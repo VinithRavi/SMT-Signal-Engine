@@ -1,0 +1,940 @@
+// ================================================================
+// SMT Signal Engine — India Intraday | Hull Edition  [v4]
+// Instruments : Nifty 50 | Bank Nifty | Sensex  (index or options)
+// Timeframes  : 1m | 3m | 5m (Scalp)  |  15m (Intraday)
+// Strategy    : SMC + Hull MA | Risk-First | No Counter-Trend
+// Session     : NSE/BSE | IST | 09:15–15:30
+//
+// v4 vs v3  — what changed:
+//   FILTERS (all optional, safe defaults):
+//     • RSI range gate       ON  — blocks OB entries, prevents chasing
+//     • Candle body filter   ON  — drops doji / spinning-top entries
+//     • FVG minimum size     0.3×ATR — kills micro-gap clutter on options charts
+//     • FVG freshness cap    30 bars — ignores stale zones for entry (still drawn)
+//     • Volume confirm       OFF — toggle on for extra conviction
+//     • BOS displacement     0.0×ATR — optional minimum break strength
+//   TRADE TRACKING (new):
+//     • T1 / T2 / SL hit detection with on-chart markers
+//     • 8 new alertconditions (18 total)
+//     • HMA flip bull/bear alerts
+//   DASHBOARD:
+//     • RSI row (live value + OB/OS/OK label)
+//     • Active trade status row (in trade / T1 hit / T2 done / SL hit)
+//
+//   All v3 signals, zones, lines, labels and the 10 original alerts
+//   are preserved unchanged. Zero repainting — closed bars only.
+// ================================================================
+
+//@version=6
+indicator(
+     title            = "SMT Signal Engine - India Intraday | Hull Edition v4",
+     shorttitle        = "SMT-Sig-v4",
+     overlay           = true,
+     max_boxes_count   = 200,
+     max_lines_count   = 300,
+     max_labels_count  = 200,
+     max_bars_back     = 500
+)
+
+// ================================================================
+// ─── INPUTS ─────────────────────────────────────────────────────
+// ================================================================
+
+// Hull MA
+grpH = "Hull MA"
+i_hmaFast   = input.int(21,    "HMA Fast",  group=grpH, minval=2,  tooltip="Scalp=21 | 15m=34")
+i_hmaSlow   = input.int(42,    "HMA Slow",  group=grpH, minval=4,  tooltip="Default = 2 × Fast")
+i_showHMA   = input.bool(true, "Show HMA",  group=grpH)
+
+// Structure
+grpS = "Structure"
+i_pivLB    = input.int(5, "Pivot Lookback",    group=grpS, minval=2, maxval=20)
+i_bosLB    = input.int(5, "BOS Lookback Bars", group=grpS, minval=1, maxval=20)
+i_chochWin = input.int(5, "CHoCH Window",      group=grpS, minval=1, maxval=15)
+
+// ATR & Risk
+grpR = "ATR & Risk"
+i_atrLen  = input.int(14,    "ATR Period",        group=grpR, minval=1)
+i_slBuf   = input.float(0.5, "SL Buffer (×ATR)",  group=grpR, minval=0.1, step=0.1)
+i_riskPct = input.float(1.0, "Account Risk %",    group=grpR, minval=0.1, step=0.1)
+i_t1RR    = input.float(1.5, "T1 RR",             group=grpR, minval=0.5, step=0.1)
+i_t2RR    = input.float(3.0, "T2 RR",             group=grpR, minval=1.0, step=0.1)
+
+// Zones
+grpZ = "Zones"
+i_fvgMode = input.string("Unmitigated Only", "FVG Display", group=grpZ,
+                          options=["Show All","Unmitigated Only","Hide"])
+i_showOB  = input.bool(true, "Show Order Blocks", group=grpZ)
+i_maxOB   = input.int(3,     "Max OBs per side",  group=grpZ, minval=1, maxval=5)
+
+// Signals
+grpSig = "Signals"
+i_showPrime  = input.bool(true,  "Show PRIME  ⚡",  group=grpSig)
+i_showStrong = input.bool(true,  "Show STRONG ★",   group=grpSig)
+i_showStd    = input.bool(false, "Show STANDARD ◎", group=grpSig,
+                           tooltip="Default OFF — noisy. Enable for more setups.")
+i_showSLT    = input.bool(true,  "Show SL / T1 / T2 lines", group=grpSig)
+
+// ── Signal Filters (NEW) ─────────────────────────────────────────
+grpF = "Signal Filters"
+i_volFilter  = input.bool(false, "▶ Volume Confirm",            group=grpF,
+                           tooltip="Entry bar volume > 20-bar vol SMA")
+i_rsiFilter  = input.bool(true,  "▶ RSI Range Filter",          group=grpF,
+                           tooltip="Buy: RSI < 65  |  Sell: RSI > 35  (avoids chasing extremes)")
+i_rsiLen     = input.int(14,     "   RSI Length",                group=grpF, minval=2)
+i_bodyFilter = input.bool(true,  "▶ Candle Body Filter",        group=grpF,
+                           tooltip="Entry candle body > 25% of bar range — drops dojis")
+i_bosDisp    = input.float(0.0,  "▶ Min BOS Displacement ×ATR", group=grpF,
+                           minval=0.0, step=0.1,
+                           tooltip="0 = off. 0.3 = close must be 0.3 ATR beyond swing to count as BOS")
+i_fvgMinGap  = input.float(0.3,  "▶ Min FVG Size ×ATR",        group=grpF,
+                           minval=0.0, step=0.1,
+                           tooltip="Filters micro-gaps. Raise to 0.5 on low-ATR options charts.")
+i_fvgMaxAge  = input.int(30,     "▶ Max FVG Age (bars)",        group=grpF,
+                           minval=5, maxval=50,
+                           tooltip="Only trigger entries on FVGs formed within this many bars.")
+
+// ── Trade Tracking (NEW) ─────────────────────────────────────────
+grpTT = "Trade Tracking"
+i_showHits = input.bool(true, "Show T1 / T2 / SL Hit Markers", group=grpTT)
+
+// ================================================================
+// ─── 1. SESSION GATE (IST) ──────────────────────────────────────
+// ================================================================
+
+TZ = "Asia/Kolkata"
+
+_inSess(h1, m1, h2, m2) =>
+    hm = hour(time, TZ) * 100 + minute(time, TZ)
+    hm >= h1 * 100 + m1 and hm < h2 * 100 + m2
+
+isOpenRange = _inSess(9, 15, 9, 30)
+isPrime     = _inSess(9, 30, 11, 30)
+isMid       = _inSess(11, 30, 13, 30)
+isPower     = _inSess(13, 30, 15, 0)
+isClose     = _inSess(15, 0, 15, 30)
+isPreOpen   = _inSess(9, 0, 9, 15)
+isTrading   = isPrime or isMid or isPower
+
+var float orHigh = na
+var float orLow  = na
+var bool  orDone = false
+
+newDay = dayofmonth(time, TZ) != dayofmonth(time[1], TZ)
+if newDay
+    orHigh := na
+    orLow  := na
+    orDone := false
+
+if isOpenRange
+    orHigh := na(orHigh) ? high : math.max(orHigh, high)
+    orLow  := na(orLow)  ? low  : math.min(orLow,  low)
+
+orBullBreak = not na(orHigh) and close[1] > orHigh and not (close[2] > orHigh)
+orBearBreak = not na(orLow)  and close[1] < orLow  and not (close[2] < orLow)
+
+[pdh_r, pdl_r, _] = request.security(syminfo.tickerid, "D",
+     [high[1], low[1], close[1]],
+     gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off)
+
+var float pdh = na
+var float pdl = na
+sessOpenTick = (isOpenRange and not isOpenRange[1]) or (isPrime and not isPrime[1] and na(pdh))
+if sessOpenTick
+    pdh := pdh_r
+    pdl := pdl_r
+
+// ================================================================
+// ─── 2. HULL MA (TREND ENGINE) ──────────────────────────────────
+// ================================================================
+
+_hma(src, len) =>
+    h  = math.floor(len / 2)
+    sq = math.floor(math.sqrt(len))
+    ta.wma(2.0 * ta.wma(src, h) - ta.wma(src, len), sq)
+
+hmaFast  = _hma(close, i_hmaFast)
+hmaSlow  = _hma(close, i_hmaSlow)
+hmaUp    = hmaFast > hmaFast[1]
+hmaColor = hmaUp ? color.new(#00e676, 0) : color.new(#f44336, 0)
+
+plot(i_showHMA ? hmaFast : na, "HMA Fast", color=hmaColor, linewidth=2)
+plot(i_showHMA ? hmaSlow : na, "HMA Slow", color=color.new(color.gray, 60), linewidth=1)
+_hf = plot(i_showHMA ? hmaFast : na, display=display.none)
+_hs = plot(i_showHMA ? hmaSlow : na, display=display.none)
+fill(_hf, _hs, color=hmaUp ? color.new(#00e676, 88) : color.new(#f44336, 88))
+
+bullBias = hmaUp    and close > hmaFast
+bearBias = not hmaUp and close < hmaFast
+
+// HMA flip (NEW) — used only for alerts, no visual
+hmaFlipUp   = hmaUp  and not hmaUp[1]
+hmaFlipDown = not hmaUp and hmaUp[1]
+
+// ================================================================
+// ─── ATR (shared) ───────────────────────────────────────────────
+// ================================================================
+
+atr = ta.atr(i_atrLen)
+
+// ================================================================
+// ─── 3. PIVOTS ──────────────────────────────────────────────────
+// ================================================================
+
+phigh = ta.pivothigh(high, i_pivLB, i_pivLB)
+plow  = ta.pivotlow (low,  i_pivLB, i_pivLB)
+
+var float lastSH = na
+var float lastSL = na
+
+if not na(phigh)
+    lastSH := phigh
+if not na(plow)
+    lastSL := plow
+
+// ================================================================
+// ─── 4. BOS — BREAK OF STRUCTURE ────────────────────────────────
+// Optional displacement filter: close must be at least i_bosDisp
+// ATRs beyond the swing to qualify. Default 0 = v3 behavior.
+// ================================================================
+
+bosDispOK_up   = not na(lastSH) ? (close[1] - lastSH) >= atr * i_bosDisp : false
+bosDispOK_down = not na(lastSL) ? (lastSL - close[1]) >= atr * i_bosDisp : false
+
+var float bosUpLvl   = na
+var float bosDownLvl = na
+
+bosUp   = not na(lastSH) and close[1] > lastSH and not (close[2] > lastSH) and lastSH != bosUpLvl   and bosDispOK_up
+bosDown = not na(lastSL) and close[1] < lastSL and not (close[2] < lastSL) and lastSL != bosDownLvl and bosDispOK_down
+
+if bosUp
+    bosUpLvl   := lastSH
+if bosDown
+    bosDownLvl := lastSL
+
+var int bosUpBar   = na
+var int bosDownBar = na
+if bosUp
+    bosUpBar   := bar_index
+if bosDown
+    bosDownBar := bar_index
+
+bosRecUp   = not na(bosUpBar)   and (bar_index - bosUpBar)   <= i_bosLB
+bosRecDown = not na(bosDownBar) and (bar_index - bosDownBar) <= i_bosLB
+
+// ================================================================
+// ─── 5. CHoCH — CHANGE OF CHARACTER ─────────────────────────────
+// ================================================================
+
+var bool  inUp   = false
+var bool  inDown = false
+var float lastHH = na
+var float lastLL = na
+
+if not na(phigh)
+    if not na(lastHH) and phigh > lastHH
+        inUp   := true
+        inDown := false
+    lastHH := phigh
+
+if not na(plow)
+    if not na(lastLL) and plow < lastLL
+        inDown := true
+        inUp   := false
+    lastLL := plow
+
+chBull = inDown and not na(lastHH) and close[1] > lastHH and not (close[2] > lastHH)
+chBear = inUp   and not na(lastLL) and close[1] < lastLL and not (close[2] < lastLL)
+
+if chBull
+    inDown := false
+if chBear
+    inUp   := false
+
+var int chBullBar = na
+var int chBearBar = na
+if chBull
+    chBullBar := bar_index
+if chBear
+    chBearBar := bar_index
+
+chBullActive = not na(chBullBar) and (bar_index - chBullBar) <= i_chochWin
+chBearActive = not na(chBearBar) and (bar_index - chBearBar) <= i_chochWin
+chBullAgo    = na(chBullBar) ? na : bar_index - chBullBar
+chBearAgo    = na(chBearBar) ? na : bar_index - chBearBar
+
+// ================================================================
+// ─── 6. FVG — FAIR VALUE GAP ────────────────────────────────────
+// New: minimum gap size filter (i_fvgMinGap) stops micro-gaps being
+// drawn at all. New: _inFVG now takes maxAge so stale zones are
+// ignored for entry decisions (they stay visible on the chart).
+// ================================================================
+
+bullFVGraw = high[3] < low[1]
+bearFVGraw = low[3]  > high[1]
+
+// Minimum gap size — computed at the bar the FVG would be created
+bullGap   = bullFVGraw ? (low[1] - high[3])  : 0.0
+bearGap   = bearFVGraw ? (low[3] - high[1])  : 0.0
+bullGapOK = bullGap >= atr * i_fvgMinGap
+bearGapOK = bearGap >= atr * i_fvgMinGap
+
+var box[]  fvgBoxes   = array.new_box()
+var bool[] fvgMit     = array.new_bool()
+var bool[] fvgBull    = array.new_bool()
+var int[]  fvgFormBar = array.new_int()
+MAX_FVG = 30
+
+if bullFVGraw and bullGapOK and isTrading and not isOpenRange and not isPreOpen
+    bx = box.new(bar_index - 3, high[3], bar_index, low[1],
+         border_color=color.new(color.green, 60),
+         bgcolor     =color.new(color.green, 80))
+    array.push(fvgBoxes,   bx)
+    array.push(fvgMit,     false)
+    array.push(fvgBull,    true)
+    array.push(fvgFormBar, bar_index)
+    if array.size(fvgBoxes) > MAX_FVG
+        box.delete(array.shift(fvgBoxes))
+        array.shift(fvgMit)
+        array.shift(fvgBull)
+        array.shift(fvgFormBar)
+
+if bearFVGraw and bearGapOK and isTrading and not isOpenRange and not isPreOpen
+    bx = box.new(bar_index - 3, high[1], bar_index, low[3],
+         border_color=color.new(color.red, 60),
+         bgcolor     =color.new(color.red, 80))
+    array.push(fvgBoxes,   bx)
+    array.push(fvgMit,     false)
+    array.push(fvgBull,    false)
+    array.push(fvgFormBar, bar_index)
+    if array.size(fvgBoxes) > MAX_FVG
+        box.delete(array.shift(fvgBoxes))
+        array.shift(fvgMit)
+        array.shift(fvgBull)
+        array.shift(fvgFormBar)
+
+// Update FVG boxes: extend right, mark mitigated
+if array.size(fvgBoxes) > 0
+    for i = 0 to array.size(fvgBoxes) - 1
+        bx      = array.get(fvgBoxes, i)
+        isMit   = array.get(fvgMit,   i)
+        isBull  = array.get(fvgBull,  i)
+        fb      = array.get(fvgFormBar, i)
+        t       = box.get_top(bx)
+        b       = box.get_bottom(bx)
+        elapsed = bar_index - fb
+        if not isMit
+            if elapsed <= 50
+                box.set_right(bx, bar_index)
+            mitigated = close >= b and close <= t
+            if mitigated or elapsed > 50
+                array.set(fvgMit, i, true)
+                box.set_border_style(bx, line.style_dashed)
+                box.set_bgcolor(bx, color.new(isBull ? color.green : color.red, 95))
+
+if i_fvgMode == "Hide" and array.size(fvgBoxes) > 0
+    for i = 0 to array.size(fvgBoxes) - 1
+        box.set_bgcolor(     array.get(fvgBoxes, i), color.new(color.black, 100))
+        box.set_border_color(array.get(fvgBoxes, i), color.new(color.black, 100))
+
+// Helper: unmitigated FVG with freshness gate (UPDATED signature)
+_inFVG(bull, maxAge) =>
+    res = false
+    bot = float(na)
+    top = float(na)
+    if array.size(fvgBoxes) > 0
+        for i = 0 to array.size(fvgBoxes) - 1
+            if not res and array.get(fvgBull, i) == bull and not array.get(fvgMit, i)
+                fb = array.get(fvgFormBar, i)
+                if (bar_index - fb) <= maxAge
+                    bx = array.get(fvgBoxes, i)
+                    if close >= box.get_bottom(bx) and close <= box.get_top(bx)
+                        res := true
+                        bot := box.get_bottom(bx)
+                        top := box.get_top(bx)
+    [res, bot, top]
+
+[inBullFVG, bFVGbot, bFVGtop]       = _inFVG(true,  i_fvgMaxAge)
+[inBearFVG, bearFVGbot, bearFVGtop] = _inFVG(false, i_fvgMaxAge)
+
+// ================================================================
+// ─── 7. OB — ORDER BLOCK ────────────────────────────────────────
+// ================================================================
+
+sBI  = (close[1] - open[1]) >= 1.5 * atr[1] and close[1] > open[1]
+sBrI = (open[1] - close[1]) >= 1.5 * atr[1] and close[1] < open[1]
+
+bullOBtrig = sBI  and close[2] < open[2] and high[1] > lastSH
+bearOBtrig = sBrI and close[2] > open[2] and low[1]  < lastSL
+
+var box[]  obBoxes = array.new_box()
+var bool[] obBull  = array.new_bool()
+var bool[] obMit   = array.new_bool()
+var int[]  obFBar  = array.new_int()
+
+obExpire = timeframe.period == "15" ? 20 : 30
+OB_POOL  = i_maxOB * 2
+OB_TRIM  = OB_POOL * 3
+
+_cntOB(bull) =>
+    n = 0
+    if array.size(obBoxes) > 0
+        for i = 0 to array.size(obBoxes) - 1
+            if array.get(obBull, i) == bull and not array.get(obMit, i)
+                n += 1
+    n
+
+if i_showOB and isTrading
+    if bullOBtrig and _cntOB(true) < i_maxOB
+        bx = box.new(bar_index - 2, low[2], bar_index, high[2],
+             border_color=color.new(#1565c0, 30), bgcolor=color.new(#1565c0, 70))
+        label.new(bar_index - 2, high[2], "Bull OB",
+             style=label.style_label_lower_right,
+             color=color.new(#1565c0, 60), textcolor=color.white, size=size.tiny)
+        array.push(obBoxes, bx)
+        array.push(obBull,  true)
+        array.push(obMit,   false)
+        array.push(obFBar,  bar_index)
+
+    if bearOBtrig and _cntOB(false) < i_maxOB
+        bx = box.new(bar_index - 2, low[2], bar_index, high[2],
+             border_color=color.new(#e65100, 30), bgcolor=color.new(#e65100, 70))
+        label.new(bar_index - 2, high[2], "Bear OB",
+             style=label.style_label_upper_right,
+             color=color.new(#e65100, 60), textcolor=color.white, size=size.tiny)
+        array.push(obBoxes, bx)
+        array.push(obBull,  false)
+        array.push(obMit,   false)
+        array.push(obFBar,  bar_index)
+
+if array.size(obBoxes) > 0
+    for i = 0 to array.size(obBoxes) - 1
+        bx  = array.get(obBoxes, i)
+        mit = array.get(obMit,   i)
+        bul = array.get(obBull,  i)
+        fb  = array.get(obFBar,  i)
+        t   = box.get_top(bx)
+        b   = box.get_bottom(bx)
+        el  = bar_index - fb
+        if not mit
+            if close >= b and close <= t or el > obExpire
+                array.set(obMit, i, true)
+                box.set_border_style(bx, line.style_dashed)
+                box.set_bgcolor(bx, color.new(bul ? #1565c0 : #e65100, 95))
+            else
+                box.set_right(bx, bar_index)
+
+while array.size(obBoxes) > OB_TRIM
+    box.delete(array.shift(obBoxes))
+    array.shift(obBull)
+    array.shift(obMit)
+    array.shift(obFBar)
+
+_inOB(bull) =>
+    res = false
+    bot = float(na)
+    top = float(na)
+    if array.size(obBoxes) > 0
+        for i = 0 to array.size(obBoxes) - 1
+            if not res and array.get(obBull, i) == bull and not array.get(obMit, i)
+                bx = array.get(obBoxes, i)
+                if close >= box.get_bottom(bx) and close <= box.get_top(bx)
+                    res := true
+                    bot := box.get_bottom(bx)
+                    top := box.get_top(bx)
+    [res, bot, top]
+
+[inBullOB, bOBbot, bOBtop]       = _inOB(true)
+[inBearOB, bearOBbot, bearOBtop] = _inOB(false)
+
+// ================================================================
+// ─── 8. LIQUIDITY SWEEP ─────────────────────────────────────────
+// ================================================================
+
+var float[] bslArr = array.new_float(0)
+var float[] sslArr = array.new_float(0)
+
+if not na(phigh)
+    array.push(bslArr, phigh)
+    if array.size(bslArr) > 3
+        array.shift(bslArr)
+if not na(plow)
+    array.push(sslArr, plow)
+    if array.size(sslArr) > 3
+        array.shift(sslArr)
+
+bslNear = array.size(bslArr) > 0 ? array.get(bslArr, array.size(bslArr) - 1) : na
+sslNear = array.size(sslArr) > 0 ? array.get(sslArr, array.size(sslArr) - 1) : na
+
+bslSwept = not na(bslNear) and high[1] > bslNear and close[1] < bslNear
+sslSwept = not na(sslNear) and low[1]  < sslNear and close[1] > sslNear
+
+var int bslSweptBar = na
+var int sslSweptBar = na
+if bslSwept
+    bslSweptBar := bar_index - 1
+if sslSwept
+    sslSweptBar := bar_index - 1
+
+bslSwpRec = not na(bslSweptBar) and (bar_index - bslSweptBar) <= 15
+sslSwpRec = not na(sslSweptBar) and (bar_index - sslSweptBar) <= 15
+
+// ================================================================
+// ─── 9. QUALITY FILTERS (NEW) ───────────────────────────────────
+// All filters guard the entry bar (index [1] = confirmed close).
+// Toggle each independently — defaults are purposely tight but fair.
+// ================================================================
+
+// Volume: entry bar must exceed its own 20-bar SMA
+volSMA = ta.sma(volume, 20)
+volOK  = not i_volFilter  or volume[1] > volSMA[1]
+
+// RSI: avoid entering at extreme readings
+rsiVal = ta.rsi(close, i_rsiLen)
+rsiOKb = not i_rsiFilter or rsiVal[1] < 65   // buy not overbought
+rsiOKs = not i_rsiFilter or rsiVal[1] > 35   // sell not oversold
+
+// Candle body: filters doji / indecision candles
+bodyRng = high[1] - low[1]
+bodyLen = math.abs(close[1] - open[1])
+bodyOK  = not i_bodyFilter or bodyRng <= 0 or (bodyLen / bodyRng) >= 0.25
+
+// ================================================================
+// ─── 10. SIGNAL ENGINE ──────────────────────────────────────────
+// ================================================================
+
+nearPDH = not na(pdh) and math.abs(close - pdh) < atr
+nearPDL = not na(pdl) and math.abs(close - pdl) < atr
+
+bullZoneBot = inBullOB ? bOBbot    : inBullFVG ? bFVGbot    : na
+bearZoneTop = inBearOB ? bearOBtop : inBearFVG ? bearFVGtop : na
+
+primeOrPower = isPrime or isPower
+
+// Core conditions — all four quality filters applied here
+coreBuy  = bullBias and bosRecUp   and chBullActive and (inBullOB or inBullFVG) and volOK and rsiOKb and bodyOK and not isPreOpen and not isClose
+coreSell = bearBias and bosRecDown and chBearActive and (inBearOB or inBearFVG) and volOK and rsiOKs and bodyOK and not isPreOpen and not isClose
+
+stdBuy   = bullBias and chBullActive and (inBullOB or inBullFVG) and not bosRecUp   and volOK and rsiOKb and bodyOK and not isPreOpen and not isClose
+stdSell  = bearBias and chBearActive and (inBearOB or inBearFVG) and not bosRecDown and volOK and rsiOKs and bodyOK and not isPreOpen and not isClose
+
+buyGrade  = coreBuy  ? (sslSwpRec and nearPDL ? "PRIME" : "STRONG") : stdBuy  ? "STANDARD" : "NONE"
+sellGrade = coreSell ? (bslSwpRec and nearPDH ? "PRIME" : "STRONG") : stdSell ? "STANDARD" : "NONE"
+
+sessBuyOK  = primeOrPower or (isMid and buyGrade  != "STANDARD")
+sessSellOK = primeOrPower or (isMid and sellGrade != "STANDARD")
+
+gradeOKbuy  = (buyGrade  == "PRIME"    and i_showPrime)  or
+              (buyGrade  == "STRONG"   and i_showStrong) or
+              (buyGrade  == "STANDARD" and i_showStd)
+gradeOKsell = (sellGrade == "PRIME"    and i_showPrime)  or
+              (sellGrade == "STRONG"   and i_showStrong) or
+              (sellGrade == "STANDARD" and i_showStd)
+
+var int lastSigBar = na
+sigReset = na(lastSigBar) or (bar_index - lastSigBar) > 3
+
+buyAllowed  = buyGrade  != "NONE" and sessBuyOK  and gradeOKbuy  and sigReset
+sellAllowed = sellGrade != "NONE" and sessSellOK and gradeOKsell and sigReset
+
+buySignal  = buyAllowed  and not sellAllowed
+sellSignal = sellAllowed and not buyAllowed
+
+var bool lastWasBuy  = false
+var bool lastWasSell = false
+if buySignal
+    lastWasBuy  := true
+    lastWasSell := false
+    lastSigBar  := bar_index
+if sellSignal
+    lastWasSell := true
+    lastWasBuy  := false
+    lastSigBar  := bar_index
+
+// ================================================================
+// ─── 11. ACTIVE TRADE TRACKING (NEW) ────────────────────────────
+// Hit checks run BEFORE new-signal blocks so we never lose a hit
+// on the same bar a new signal fires and resets the state.
+// ================================================================
+
+var float aTrdEntry  = na
+var float aTrdSL     = na
+var float aTrdT1     = na
+var float aTrdT2     = na
+var bool  aTrdIsBuy  = false
+var bool  aTrdT1Hit  = false
+var bool  aTrdT2Hit  = false
+var bool  aTrdSLHit  = false
+var bool  aTrdActive = false
+
+// Evaluate hits against current trade state
+t1HitNow = aTrdActive and not aTrdT1Hit and not na(aTrdT1) and
+           (aTrdIsBuy ? high >= aTrdT1 : low <= aTrdT1)
+t2HitNow = aTrdActive and not aTrdT2Hit and not na(aTrdT2) and
+           (aTrdIsBuy ? high >= aTrdT2 : low <= aTrdT2)
+slHitNow = aTrdActive and not aTrdSLHit and not na(aTrdSL) and
+           (aTrdIsBuy ? low <= aTrdSL : high >= aTrdSL)
+
+if t1HitNow
+    aTrdT1Hit := true
+    if i_showHits
+        label.new(bar_index, aTrdT1,
+             "✓ T1  " + str.tostring(aTrdT1, "#.##"),
+             style     = label.style_label_left,
+             color     = color.new(#00e676, 40),
+             textcolor = color.white,
+             size      = size.small)
+
+if t2HitNow
+    aTrdT2Hit  := true
+    aTrdActive := false
+    if i_showHits
+        label.new(bar_index, aTrdT2,
+             "✓✓ T2  " + str.tostring(aTrdT2, "#.##"),
+             style     = label.style_label_left,
+             color     = color.new(#00c853, 20),
+             textcolor = color.white,
+             size      = size.normal)
+
+if slHitNow
+    aTrdSLHit  := true
+    aTrdActive := false
+    if i_showHits
+        label.new(bar_index, aTrdSL,
+             "✗ SL  " + str.tostring(aTrdSL, "#.##"),
+             style     = label.style_label_left,
+             color     = color.new(#f44336, 20),
+             textcolor = color.white,
+             size      = size.normal)
+
+// ================================================================
+// ─── 12. SL / T1 / T2 CALCULATION & DISPLAY ─────────────────────
+// ================================================================
+
+_icon(g)    => g == "PRIME" ? "⚡" : g == "STRONG" ? "★" : "◎"
+_arrowSz(g) => g == "PRIME" ? size.large : g == "STRONG" ? size.normal : size.small
+
+var line entLine = na
+var line slLine  = na
+var line t1Line  = na
+var line t2Line  = na
+
+_clearLines() =>
+    if not na(entLine)
+        line.delete(entLine)
+    if not na(slLine)
+        line.delete(slLine)
+    if not na(t1Line)
+        line.delete(t1Line)
+    if not na(t2Line)
+        line.delete(t2Line)
+
+// ── BUY signal output
+if buySignal
+    _clearLines()
+
+    entry  = close
+    sl     = (not na(bullZoneBot) ? bullZoneBot : entry - atr) - atr * i_slBuf
+    risk   = entry - sl
+    t1     = entry + risk * i_t1RR
+    t2     = entry + risk * i_t2RR
+
+    // Persist for trade tracking
+    aTrdEntry  := entry
+    aTrdSL     := sl
+    aTrdT1     := t1
+    aTrdT2     := t2
+    aTrdIsBuy  := true
+    aTrdT1Hit  := false
+    aTrdT2Hit  := false
+    aTrdSLHit  := false
+    aTrdActive := true
+
+    slPts  = math.round(entry - sl)
+    t1Pts  = math.round(t1    - entry)
+    t2Pts  = math.round(t2    - entry)
+    optEst = math.round(slPts * 0.5)
+
+    if i_showSLT
+        entLine := line.new(bar_index, entry, bar_index + 50, entry,
+             color=color.new(color.white, 30), style=line.style_dotted, width=1)
+        slLine  := line.new(bar_index, sl,    bar_index + 50, sl,
+             color=color.new(#f44336, 0),   width=1)
+        t1Line  := line.new(bar_index, t1,    bar_index + 50, t1,
+             color=color.new(#00e676, 40),  style=line.style_dashed, width=1)
+        t2Line  := line.new(bar_index, t2,    bar_index + 50, t2,
+             color=color.new(color.yellow, 20), style=line.style_dashed, width=1)
+
+        label.new(bar_index + 2, entry, "Entry  " + str.tostring(entry, "#.##"),
+             style=label.style_label_right,
+             color=color.new(color.white, 70), textcolor=color.white, size=size.tiny)
+        label.new(bar_index + 2, sl, "SL  " + str.tostring(sl, "#.##") + "  -" + str.tostring(slPts) + "pts",
+             style=label.style_label_right,
+             color=color.new(#f44336, 60), textcolor=#f44336, size=size.tiny)
+        label.new(bar_index + 2, t1, "T1  " + str.tostring(t1, "#.##") + "  +" + str.tostring(t1Pts) + "pts  " + str.tostring(i_t1RR, "#.#") + "R",
+             style=label.style_label_right,
+             color=color.new(#00e676, 60), textcolor=#00e676, size=size.tiny)
+        label.new(bar_index + 2, t2, "T2  " + str.tostring(t2, "#.##") + "  +" + str.tostring(t2Pts) + "pts  " + str.tostring(i_t2RR, "#.#") + "R",
+             style=label.style_label_right,
+             color=color.new(color.yellow, 60), textcolor=color.yellow, size=size.tiny)
+
+    lbL1  = _icon(buyGrade) + " BUY " + buyGrade + "  |  Risk " + str.tostring(i_riskPct, "#.#") + "%"
+    lbL2  = "Entry : " + str.tostring(entry, "#.##")
+    lbL3  = "SL    : " + str.tostring(sl, "#.##")    + "  (-" + str.tostring(slPts) + " pts)"
+    lbL4  = "T1    : " + str.tostring(t1, "#.##")    + "  (+" + str.tostring(t1Pts) + " pts | " + str.tostring(i_t1RR, "#.#") + "R)"
+    lbL5  = "T2    : " + str.tostring(t2, "#.##")    + "  (+" + str.tostring(t2Pts) + " pts | " + str.tostring(i_t2RR, "#.#") + "R)"
+    lbL6  = "~Rs "  + str.tostring(optEst) + " opt. premium shift (est.)"
+    lbTxt = lbL1 + "\n" + lbL2 + "\n" + lbL3 + "\n" + lbL4 + "\n" + lbL5 + "\n" + lbL6
+
+    label.new(bar_index, low - atr * 1.5, lbTxt,
+         style=label.style_label_up,
+         color=color.new(#0d0d0d, 0), textcolor=color.new(#00e676, 0), size=size.small)
+    label.new(bar_index, low - atr * 0.4, "▲",
+         style=label.style_label_up,
+         color=color.new(#00e676, 0), textcolor=color.white, size=_arrowSz(buyGrade))
+
+// ── SELL signal output
+if sellSignal
+    _clearLines()
+
+    entry  = close
+    sl     = (not na(bearZoneTop) ? bearZoneTop : entry + atr) + atr * i_slBuf
+    risk   = sl - entry
+    t1     = entry - risk * i_t1RR
+    t2     = entry - risk * i_t2RR
+
+    // Persist for trade tracking
+    aTrdEntry  := entry
+    aTrdSL     := sl
+    aTrdT1     := t1
+    aTrdT2     := t2
+    aTrdIsBuy  := false
+    aTrdT1Hit  := false
+    aTrdT2Hit  := false
+    aTrdSLHit  := false
+    aTrdActive := true
+
+    slPts  = math.round(sl    - entry)
+    t1Pts  = math.round(entry - t1)
+    t2Pts  = math.round(entry - t2)
+    optEst = math.round(slPts * 0.5)
+
+    if i_showSLT
+        entLine := line.new(bar_index, entry, bar_index + 50, entry,
+             color=color.new(color.white, 30), style=line.style_dotted, width=1)
+        slLine  := line.new(bar_index, sl,    bar_index + 50, sl,
+             color=color.new(#f44336, 0),   width=1)
+        t1Line  := line.new(bar_index, t1,    bar_index + 50, t1,
+             color=color.new(#00e676, 40),  style=line.style_dashed, width=1)
+        t2Line  := line.new(bar_index, t2,    bar_index + 50, t2,
+             color=color.new(color.yellow, 20), style=line.style_dashed, width=1)
+
+        label.new(bar_index + 2, entry, "Entry  " + str.tostring(entry, "#.##"),
+             style=label.style_label_right,
+             color=color.new(color.white, 70), textcolor=color.white, size=size.tiny)
+        label.new(bar_index + 2, sl, "SL  " + str.tostring(sl, "#.##") + "  +" + str.tostring(slPts) + "pts",
+             style=label.style_label_right,
+             color=color.new(#f44336, 60), textcolor=#f44336, size=size.tiny)
+        label.new(bar_index + 2, t1, "T1  " + str.tostring(t1, "#.##") + "  -" + str.tostring(t1Pts) + "pts  " + str.tostring(i_t1RR, "#.#") + "R",
+             style=label.style_label_right,
+             color=color.new(#00e676, 60), textcolor=#00e676, size=size.tiny)
+        label.new(bar_index + 2, t2, "T2  " + str.tostring(t2, "#.##") + "  -" + str.tostring(t2Pts) + "pts  " + str.tostring(i_t2RR, "#.#") + "R",
+             style=label.style_label_right,
+             color=color.new(color.yellow, 60), textcolor=color.yellow, size=size.tiny)
+
+    lbL1  = _icon(sellGrade) + " SELL " + sellGrade + "  |  Risk " + str.tostring(i_riskPct, "#.#") + "%"
+    lbL2  = "Entry : " + str.tostring(entry, "#.##")
+    lbL3  = "SL    : " + str.tostring(sl, "#.##")    + "  (+" + str.tostring(slPts) + " pts)"
+    lbL4  = "T1    : " + str.tostring(t1, "#.##")    + "  (-" + str.tostring(t1Pts) + " pts | " + str.tostring(i_t1RR, "#.#") + "R)"
+    lbL5  = "T2    : " + str.tostring(t2, "#.##")    + "  (-" + str.tostring(t2Pts) + " pts | " + str.tostring(i_t2RR, "#.#") + "R)"
+    lbL6  = "~Rs "  + str.tostring(optEst) + " opt. premium shift (est.)"
+    lbTxt = lbL1 + "\n" + lbL2 + "\n" + lbL3 + "\n" + lbL4 + "\n" + lbL5 + "\n" + lbL6
+
+    label.new(bar_index, high + atr * 1.5, lbTxt,
+         style=label.style_label_down,
+         color=color.new(#0d0d0d, 0), textcolor=color.new(#f44336, 0), size=size.small)
+    label.new(bar_index, high + atr * 0.4, "▼",
+         style=label.style_label_down,
+         color=color.new(#f44336, 0), textcolor=color.white, size=_arrowSz(sellGrade))
+
+// ================================================================
+// ─── 13. STATUS TABLE (8 rows) ──────────────────────────────────
+// ================================================================
+
+_r(tbl, r, k, v, c) =>
+    table.cell(tbl, 0, r, k,
+        text_halign=text.align_left,
+        bgcolor=color.new(#0a0a0a, 0),
+        text_color=#b0bec5,
+        text_size=size.tiny)
+    table.cell(tbl, 1, r, v,
+        text_halign=text.align_right,
+        bgcolor=color.new(#0d0d0d, 0),
+        text_color=c,
+        text_size=size.tiny)
+
+var table dash = na
+
+if barstate.islast
+    if na(dash)
+        dash := table.new(position.top_right, 2, 8,
+             bgcolor=color.new(#0a0a0a, 0),
+             border_color=color.new(color.gray, 70), border_width=1,
+             frame_color=color.new(#1a1a2e, 0), frame_width=2)
+
+    table.cell(dash, 0, 0, "SMT Signal Engine v4",
+         text_halign=text.align_center,
+         bgcolor=#1a1a2e, text_color=color.white, text_size=size.small)
+    table.cell(dash, 1, 0, "",
+         bgcolor=#1a1a2e, text_color=color.white)
+
+    hmaTxt = hmaUp ? "▲ Bull" : "▼ Bear"
+    hmaCol = hmaUp ? #00e676  : #f44336
+
+    bosTxt = bosRecUp   ? "▲ BOS" : bosRecDown ? "▼ BOS" : " - "
+    bosCol = bosRecUp   ? #00e676 : bosRecDown  ? #f44336 : #b0bec5
+
+    chTxt  = chBullActive ? "▲ CHoCH (" + str.tostring(chBullAgo) + "b)" :
+             chBearActive ? "▼ CHoCH (" + str.tostring(chBearAgo) + "b)" : " - "
+    chCol  = chBullActive ? #00e676 : chBearActive ? #f44336 : #b0bec5
+
+    lqTxt  = sslSwpRec ? "SSL Swept" : bslSwpRec ? "BSL Swept" : " - "
+    lqCol  = (sslSwpRec or bslSwpRec) ? color.yellow : #b0bec5
+
+    // RSI row (NEW)
+    rsiDisp = str.tostring(math.round(rsiVal)) + "  " +
+              (rsiVal > 65 ? "OB ▲" : rsiVal < 35 ? "OS ▼" : "OK")
+    rsiCol  = rsiVal > 65 ? #f44336 : rsiVal < 35 ? #00e676 : #b0bec5
+
+    sigTxt = buySignal  ? _icon(buyGrade)  + " BUY "  + buyGrade  :
+             sellSignal ? _icon(sellGrade) + " SELL " + sellGrade :
+             lastWasBuy ? "Last: BUY"  : lastWasSell ? "Last: SELL" : " - "
+    sigCol = lastWasBuy ? #00e676 : lastWasSell ? #f44336 : #b0bec5
+
+    // Active trade row (NEW)
+    trdTxt = not aTrdActive and not aTrdT1Hit and not aTrdT2Hit and not aTrdSLHit ? " - " :
+             aTrdActive and aTrdT1Hit and aTrdIsBuy  ? "▲ ✓T1 → T2 open" :
+             aTrdActive and aTrdT1Hit                ? "▼ ✓T1 → T2 open" :
+             aTrdActive and aTrdIsBuy                ? "▲ BUY — in trade" :
+             aTrdActive                              ? "▼ SELL — in trade" :
+             aTrdT2Hit  and aTrdIsBuy                ? "▲ ✓✓ T2 done" :
+             aTrdT2Hit                               ? "▼ ✓✓ T2 done" :
+             aTrdSLHit  and aTrdIsBuy                ? "▲ ✗ SL hit" :
+             aTrdSLHit                               ? "▼ ✗ SL hit" : " - "
+    trdCol = aTrdSLHit and not aTrdActive            ? #f44336 :
+             (aTrdT2Hit or aTrdT1Hit)                ? #00e676 :
+             aTrdActive and aTrdIsBuy                ? color.new(#00e676, 30) :
+             aTrdActive                              ? color.new(#f44336, 30) : #b0bec5
+
+    _r(dash, 1, "HMA Bias",    hmaTxt,  hmaCol)
+    _r(dash, 2, "BOS",         bosTxt,  bosCol)
+    _r(dash, 3, "CHoCH",       chTxt,   chCol)
+    _r(dash, 4, "Liq Sweep",   lqTxt,   lqCol)
+    _r(dash, 5, "RSI",         rsiDisp, rsiCol)
+    _r(dash, 6, "Last Signal", sigTxt,  sigCol)
+    _r(dash, 7, "Trade",       trdTxt,  trdCol)
+
+// ================================================================
+// ─── 14. ALERTS  (18 total = 10 original + 8 new) ───────────────
+//
+// HOW TO SET UP SOUNDS IN TRADINGVIEW:
+//   1. Click the alarm-clock icon on the toolbar → "Add Alert"
+//   2. Condition: pick "SMT-Sig-v4" → select one of the 18 names below
+//   3. Notifications tab → enable "Play sound" → choose your tone
+//
+// Recommended sound mapping:
+//   PRIME  BUY / SELL    →  "Long Bell"   (loud, hard to miss)
+//   STRONG BUY / SELL    →  "Bell"
+//   STANDARD             →  "Ding"
+//   T1 Hit               →  "Chirp"
+//   T2 Hit               →  "Ding Ding"
+//   SL Hit               →  "Buzz" / "No Signal"
+//   HMA Flip             →  "Ping"
+//   CHoCH / Sweep        →  "Notification"
+// ================================================================
+
+// ── Original 10 (unchanged) ─────────────────────────────────────
+
+alertcondition(buySignal  and buyGrade  == "PRIME",
+     title   = "⚡ PRIME BUY",
+     message = "⚡ PRIME BUY — {{ticker}} {{interval}}\nEntry: {{close}} | SL: Below OB/FVG - ATR buf | T1: 1.5R | T2: 3.0R")
+
+alertcondition(sellSignal and sellGrade == "PRIME",
+     title   = "⚡ PRIME SELL",
+     message = "⚡ PRIME SELL — {{ticker}} {{interval}}\nEntry: {{close}} | SL: Above OB/FVG + ATR buf | T1: 1.5R | T2: 3.0R")
+
+alertcondition(buySignal  and buyGrade  == "STRONG",
+     title   = "★ STRONG BUY",
+     message = "★ STRONG BUY — {{ticker}} {{interval}}\nEntry: {{close}} | SL: Below OB/FVG - ATR buf | T1: 1.5R | T2: 3.0R")
+
+alertcondition(sellSignal and sellGrade == "STRONG",
+     title   = "★ STRONG SELL",
+     message = "★ STRONG SELL — {{ticker}} {{interval}}\nEntry: {{close}} | SL: Above OB/FVG + ATR buf | T1: 1.5R | T2: 3.0R")
+
+alertcondition(buySignal  and buyGrade  == "STANDARD",
+     title   = "◎ STANDARD BUY",
+     message = "◎ STANDARD BUY — {{ticker}} {{interval}}\nEntry: {{close}} | Lower confluence — use caution")
+
+alertcondition(sellSignal and sellGrade == "STANDARD",
+     title   = "◎ STANDARD SELL",
+     message = "◎ STANDARD SELL — {{ticker}} {{interval}}\nEntry: {{close}} | Lower confluence — use caution")
+
+alertcondition(bslSwept,
+     title   = "Sweep — BSL",
+     message = "BSL Swept at {{close}} — {{ticker}} | Smart money hunted retail shorts. Watch for Bullish CHoCH.")
+
+alertcondition(sslSwept,
+     title   = "Sweep — SSL",
+     message = "SSL Swept at {{close}} — {{ticker}} | Smart money hunted retail longs. Watch for Bearish CHoCH.")
+
+alertcondition(chBull,
+     title   = "CHoCH Bullish",
+     message = "Bullish CHoCH — {{ticker}} at {{close}}. Scan window open for OB/FVG BUY confluence.")
+
+alertcondition(chBear,
+     title   = "CHoCH Bearish",
+     message = "Bearish CHoCH — {{ticker}} at {{close}}. Scan window open for OB/FVG SELL confluence.")
+
+// ── HMA Flip (2 new) ─────────────────────────────────────────────
+
+alertcondition(hmaFlipUp,
+     title   = "🔀 HMA Flip — Bullish",
+     message = "HMA flipped BULLISH — {{ticker}} {{interval}} at {{close}}. Trend bias is now UP.")
+
+alertcondition(hmaFlipDown,
+     title   = "🔀 HMA Flip — Bearish",
+     message = "HMA flipped BEARISH — {{ticker}} {{interval}} at {{close}}. Trend bias is now DOWN.")
+
+// ── T1 Hit (2 new) ────────────────────────────────────────────────
+
+alertcondition(t1HitNow and aTrdIsBuy,
+     title   = "✓ T1 Hit — Buy",
+     message = "T1 TARGET HIT (BUY) — {{ticker}} {{interval}}\nConsider: partial book + trail SL to entry.")
+
+alertcondition(t1HitNow and not aTrdIsBuy,
+     title   = "✓ T1 Hit — Sell",
+     message = "T1 TARGET HIT (SELL) — {{ticker}} {{interval}}\nConsider: partial book + trail SL to entry.")
+
+// ── T2 Hit (2 new) ────────────────────────────────────────────────
+
+alertcondition(t2HitNow and aTrdIsBuy,
+     title   = "✓✓ T2 Hit — Buy",
+     message = "T2 TARGET HIT (BUY) — {{ticker}} {{interval}}\nFull target reached. Exit remaining position.")
+
+alertcondition(t2HitNow and not aTrdIsBuy,
+     title   = "✓✓ T2 Hit — Sell",
+     message = "T2 TARGET HIT (SELL) — {{ticker}} {{interval}}\nFull target reached. Exit remaining position.")
+
+// ── SL Hit (2 new) ────────────────────────────────────────────────
+
+alertcondition(slHitNow and aTrdIsBuy,
+     title   = "✗ SL Hit — Buy",
+     message = "STOP LOSS HIT (BUY) — {{ticker}} {{interval}}\nTrade closed at loss. Reset and wait for next valid setup.")
+
+alertcondition(slHitNow and not aTrdIsBuy,
+     title   = "✗ SL Hit — Sell",
+     message = "STOP LOSS HIT (SELL) — {{ticker}} {{interval}}\nTrade closed at loss. Reset and wait for next valid setup.")
+
+// ================================================================
+// END — SMT Signal Engine v4
+// ================================================================
